@@ -84,10 +84,20 @@ def test_apbdes_normalization():
     assert rows[0]["year"] == 2026 and rows[0]["items"][0]["progress"] == "80%"
 
 
-def test_publicize_media_uses_api_proxy_without_source_host():
-    url = main.publicize("https://pecangaankulon.jepara.go.id/storage-desa?path=file.pdf&signature=abc")
-    assert url.startswith("/api/v1/media?path=")
+def test_publicize_proxies_official_media_url():
+    url = main.publicize("https://pecangaankulon.jepara.go.id/storage-desa?path=file.pdf&signature=abc", "https://api.example.test")
+    assert url.startswith("https://api.example.test/api/v1/media?path=")
     assert "pecangaankulon.jepara.go.id" not in url
+
+
+def test_publicize_preserves_absolute_official_urls():
+    url = "https://pecangaankulon.jepara.go.id/storage-desa?path=file.pdf&signature=abc"
+    assert main.publicize(url) == "/storage-desa?path=file.pdf&signature=abc"
+
+
+def test_publicize_preserves_external_absolute_urls():
+    url = "https://example.test/files/document.pdf?download=1"
+    assert main.publicize(url) == url
 
 
 @pytest.fixture
@@ -103,12 +113,12 @@ def test_categories_documented():
 
 
 def test_list_search_and_pagination(fake_content):
-    result = run_without_io(main.list_content(category="articles", q="berita b", page=1, page_size=1, category_id=None, refresh=False))
+    result = run_without_io(main._list_content(category="articles", q="berita b", page=1, page_size=1, category_id=None, refresh=False, api_base="https://api.example.test"))
     assert result["pagination"]["total"] == 1
     assert result["data"][0]["title"] == "Berita B"
 
 
 def test_invalid_pagination_rejected():
-    operation = main.app.openapi()["paths"]["/api/v1/{category}"]["get"]
+    operation = main.app.openapi()["paths"]["/api/v1/articles"]["get"]
     page_parameter = next(parameter for parameter in operation["parameters"] if parameter["name"] == "page")
     assert page_parameter["schema"]["minimum"] == 1

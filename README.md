@@ -4,7 +4,7 @@ FastAPI adapter for public content on the official OpenSID village website.
 
 Run with `python -m pip install -r requirements.txt` then `uvicorn app.main:app --reload`. Open `/docs` for interactive OpenAPI docs. Data is cached in SQLite for 24 hours; if refresh fails, the last cached copy is served.
 
-Endpoints: `GET /api/v1/categories` and `GET /api/v1/{articles|lapak|produk_hukum|informasi_publik|galeri|pembangunan|apbdes}`. Lists return `{data, pagination, source, cache_ttl_seconds}` and support `q`, `page`, and `page_size`. Lapak uses the site's JSON API at `/internal_api/lapak/produk`, includes product, seller, category, image and WhatsApp fields, and supports `category_id`. `GET /api/v1/lapak/categories` returns Lapak filter options. Append `refresh=true` to force a cache refresh.
+Endpoints: `GET /api/v1/categories`, `GET /api/v1/articles`, `GET /api/v1/lapak`, `GET /api/v1/produk_hukum`, `GET /api/v1/informasi_publik`, `GET /api/v1/galeri`, `GET /api/v1/pembangunan`, and `GET /api/v1/apbdes`. Each content collection has its own endpoint. Lists return `{data, pagination, source, cache_ttl_seconds}` and support `q`, `page`, and `page_size`. Lapak uses the site's JSON API at `/internal_api/lapak/produk`, includes product, seller, category, image and WhatsApp fields, and supports `category_id`. `GET /api/v1/lapak/categories` returns Lapak filter options. Append `refresh=true` to force a cache refresh.
 
 Detail endpoints: `GET /api/v1/articles/detail?url=/artikel/...`, `GET /api/v1/galeri/{album_id}`, and `GET /api/v1/pembangunan/{slug}`. Detail records are cached for 24 hours and accept `refresh=true`.
 

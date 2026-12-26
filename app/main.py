@@ -5,11 +5,10 @@ import os
 import sqlite3
 import time
 from contextlib import closing
-from typing import Literal
 from urllib.parse import urlparse, urlencode
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from .scraper import BASE_URL, CATEGORIES, parse_listing, parse_lapak, parse_lapak_categories, parse_public_information, parse_article_detail, parse_legal_products, parse_gallery, parse_development, parse_apbdes
@@ -19,17 +18,30 @@ TTL_SECONDS = 86400
 app = FastAPI(title="Pecangaan Kulon Open Data API", version="1.0.0", description="Normalized public content from the official village website. Cache refreshes every 24 hours.")
 
 
-def publicize(value):
-    """Hide source host and route first-party media through this API."""
+def publicize(value, api_base: str = ""):
+    """Hide the source host, proxy its assets, and absolutize other relative URLs."""
     if isinstance(value, str):
-        path = value.removeprefix(BASE_URL) if value.startswith(BASE_URL + "/") else value
+        parsed = urlparse(value)
+        path = parsed.path
+        official = parsed.netloc == urlparse(BASE_URL).netloc
+        if official:
+            path = parsed.path
+        elif value.startswith("/") and not value.startswith("//"):
+            path = parsed.path
+        else:
+            return value
         if path.startswith(("/storage-desa", "/desa/upload/")):
-            return "/api/v1/media?" + urlencode({"path": path})
-        return path
+            source_path = path + (("?" + parsed.query) if parsed.query else "")
+            return f"{api_base}/api/v1/media?" + urlencode({"path": source_path})
+        if official:
+            return path + (("?" + parsed.query) if parsed.query else "") + (("#" + parsed.fragment) if parsed.fragment else "")
+        if value.startswith("/") and not value.startswith("//"):
+            return BASE_URL + value
+        return value
     if isinstance(value, list):
-        return [publicize(item) for item in value]
+        return [publicize(item, api_base) for item in value]
     if isinstance(value, dict):
-        return {key: publicize(item) for key, item in value.items()}
+        return {key: publicize(item, api_base) for key, item in value.items()}
     return value
 
 
@@ -175,37 +187,40 @@ async def fetch_category(category: str) -> list[dict]:
 
 
 @app.get("/health", tags=["meta"])
-async def health():
-    return {"status": "ok", "source": "/"}
+async def health(request: Request):
+    return {"status": "ok", "source": str(request.base_url).rstrip("/") + "/"}
 
 
 @app.get("/api/v1/categories", tags=["meta"])
-async def categories():
-    return {"categories": [{"key": key, "path": f"/api/v1/{key}", "source": path} for key, path in CATEGORIES.items()], "cache_ttl_seconds": TTL_SECONDS}
+async def categories(request: Request):
+    api_base = str(request.base_url).rstrip("/")
+    return {"categories": [{"key": key, "path": f"{api_base}/api/v1/{key}", "source": path} for key, path in CATEGORIES.items()], "cache_ttl_seconds": TTL_SECONDS}
 
 
 @app.get("/api/v1/lapak/categories", tags=["lapak"])
-async def lapak_categories(refresh: bool = False):
+async def lapak_categories(request: Request, refresh: bool = False):
+    api_base = str(request.base_url).rstrip("/")
     key = "lapak_categories"
     with closing(connect()) as db:
         cached = db.execute("SELECT payload,fetched_at FROM cache WHERE category=?", (key,)).fetchone()
     if cached and not refresh and time.time() - cached[1] < TTL_SECONDS:
-        return {"data": publicize(json.loads(cached[0])), "source": "/internal_api/lapak/kategori", "cache_ttl_seconds": TTL_SECONDS}
+        return {"data": publicize(json.loads(cached[0]), api_base), "source": "/internal_api/lapak/kategori", "cache_ttl_seconds": TTL_SECONDS}
     try:
         async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36", "X-Requested-With": "XMLHttpRequest", "Referer": f"{BASE_URL}/lapak"}) as client:
             response = await client.get(f"{BASE_URL}/internal_api/lapak/kategori")
             response.raise_for_status()
             items = parse_lapak_categories(response.json())
     except httpx.HTTPError as exc:
-        if cached: return {"data": publicize(json.loads(cached[0])), "source": "/internal_api/lapak/kategori", "cache_ttl_seconds": TTL_SECONDS}
+        if cached: return {"data": publicize(json.loads(cached[0]), api_base), "source": "/internal_api/lapak/kategori", "cache_ttl_seconds": TTL_SECONDS}
         raise HTTPException(502, "Lapak category source unavailable") from exc
     with closing(connect()) as db:
         db.execute("INSERT INTO cache(category,payload,fetched_at) VALUES(?,?,?) ON CONFLICT(category) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at", (key, json.dumps(items, ensure_ascii=False), time.time())); db.commit()
-    return {"data": publicize(items), "source": "/internal_api/lapak/kategori", "cache_ttl_seconds": TTL_SECONDS}
+    return {"data": publicize(items, api_base), "source": "/internal_api/lapak/kategori", "cache_ttl_seconds": TTL_SECONDS}
 
 
 @app.get("/api/v1/articles/detail", tags=["articles"])
-async def article_detail(url: str = Query(..., description="Article path (for example /artikel/2026/12/14/slug) or absolute official URL"), refresh: bool = False):
+async def article_detail(request: Request, url: str = Query(..., description="Article path (for example /artikel/2026/12/14/slug) or absolute official URL"), refresh: bool = False):
+    api_base = str(request.base_url).rstrip("/")
     if url.startswith("/"):
         url = BASE_URL + url
     parsed = urlparse(url)
@@ -215,13 +230,13 @@ async def article_detail(url: str = Query(..., description="Article path (for ex
     with closing(connect()) as db:
         cached = db.execute("SELECT payload,fetched_at FROM cache WHERE category=?", (key,)).fetchone()
     if cached and not refresh and time.time() - cached[1] < TTL_SECONDS:
-        return {"data": publicize(json.loads(cached[0])), "cache_ttl_seconds": TTL_SECONDS}
+        return {"data": publicize(json.loads(cached[0]), api_base), "cache_ttl_seconds": TTL_SECONDS}
     try:
         async with httpx.AsyncClient(timeout=20, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}) as client:
             response = await client.get(url)
             response.raise_for_status()
     except httpx.HTTPError as exc:
-        if cached: return {"data": publicize(json.loads(cached[0])), "cache_ttl_seconds": TTL_SECONDS}
+        if cached: return {"data": publicize(json.loads(cached[0]), api_base), "cache_ttl_seconds": TTL_SECONDS}
         raise HTTPException(502, "Article source unavailable") from exc
     item = parse_article_detail(response.text, str(response.url))
     if not item:
@@ -229,16 +244,17 @@ async def article_detail(url: str = Query(..., description="Article path (for ex
     with closing(connect()) as db:
         db.execute("INSERT INTO cache(category,payload,fetched_at) VALUES(?,?,?) ON CONFLICT(category) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at", (key, json.dumps(item, ensure_ascii=False), time.time()))
         db.commit()
-    return {"data": publicize(item), "cache_ttl_seconds": TTL_SECONDS}
+    return {"data": publicize(item, api_base), "cache_ttl_seconds": TTL_SECONDS}
 
 
 @app.get("/api/v1/galeri/{gallery_id}", tags=["galeri"])
-async def gallery_detail(gallery_id: int, refresh: bool = False):
+async def gallery_detail(gallery_id: int, request: Request, refresh: bool = False):
+    api_base = str(request.base_url).rstrip("/")
     key = f"gallery_detail:{gallery_id}"
     with closing(connect()) as db:
         cached = db.execute("SELECT payload,fetched_at FROM cache WHERE category=?", (key,)).fetchone()
     if cached and not refresh and time.time() - cached[1] < TTL_SECONDS:
-        return {"data": publicize(json.loads(cached[0])), "cache_ttl_seconds": TTL_SECONDS}
+        return {"data": publicize(json.loads(cached[0]), api_base), "cache_ttl_seconds": TTL_SECONDS}
     albums = await fetch_category("galeri")
     album = next((item for item in albums if item.get("id") == str(gallery_id)), None)
     if not album:
@@ -249,39 +265,39 @@ async def gallery_detail(gallery_id: int, refresh: bool = False):
             response.raise_for_status()
             photos = parse_gallery(response.json())
     except httpx.HTTPError as exc:
-        if cached: return {"data": publicize(json.loads(cached[0])), "cache_ttl_seconds": TTL_SECONDS}
+        if cached: return {"data": publicize(json.loads(cached[0]), api_base), "cache_ttl_seconds": TTL_SECONDS}
         raise HTTPException(502, "Gallery source unavailable") from exc
     item = {**album, "photos": [{"id": photo["id"], "name": photo["title"], "image_url": photo["cover_image_url"], "uploaded_at": photo["uploaded_at"]} for photo in photos], "photo_count": len(photos)}
     with closing(connect()) as db:
         db.execute("INSERT INTO cache(category,payload,fetched_at) VALUES(?,?,?) ON CONFLICT(category) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at", (key, json.dumps(item, ensure_ascii=False), time.time())); db.commit()
-    return {"data": publicize(item), "cache_ttl_seconds": TTL_SECONDS}
+    return {"data": publicize(item, api_base), "cache_ttl_seconds": TTL_SECONDS}
 
 
 @app.get("/api/v1/pembangunan/{slug}", tags=["pembangunan"])
-async def development_detail(slug: str, refresh: bool = False):
+async def development_detail(slug: str, request: Request, refresh: bool = False):
+    api_base = str(request.base_url).rstrip("/")
     key = f"development_detail:{slug}"
     with closing(connect()) as db:
         cached = db.execute("SELECT payload,fetched_at FROM cache WHERE category=?", (key,)).fetchone()
     if cached and not refresh and time.time() - cached[1] < TTL_SECONDS:
-        return {"data": publicize(json.loads(cached[0])), "cache_ttl_seconds": TTL_SECONDS}
+        return {"data": publicize(json.loads(cached[0]), api_base), "cache_ttl_seconds": TTL_SECONDS}
     try:
         async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "X-Requested-With": "XMLHttpRequest", "Referer": f"{BASE_URL}/pembangunan/{slug}"}) as client:
             response = await client.get(f"{BASE_URL}/internal_api/pembangunan", params={"filter[slug]": slug})
             response.raise_for_status()
             items = parse_development(response.json())
     except httpx.HTTPError as exc:
-        if cached: return {"data": publicize(json.loads(cached[0])), "cache_ttl_seconds": TTL_SECONDS}
+        if cached: return {"data": publicize(json.loads(cached[0]), api_base), "cache_ttl_seconds": TTL_SECONDS}
         raise HTTPException(502, "Development source unavailable") from exc
     if not items:
         raise HTTPException(404, "Development project was not found")
     item = items[0]
     with closing(connect()) as db:
         db.execute("INSERT INTO cache(category,payload,fetched_at) VALUES(?,?,?) ON CONFLICT(category) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at", (key, json.dumps(item, ensure_ascii=False), time.time())); db.commit()
-    return {"data": publicize(item), "cache_ttl_seconds": TTL_SECONDS}
+    return {"data": publicize(item, api_base), "cache_ttl_seconds": TTL_SECONDS}
 
 
-@app.get("/api/v1/{category}", tags=["content"])
-async def list_content(category: Literal["articles", "lapak", "produk_hukum", "informasi_publik", "galeri", "pembangunan", "apbdes"], q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), category_id: int | None = Query(None, description="Lapak upstream category ID"), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+async def _list_content(category: str, q: str | None, page: int, page_size: int, category_id: int | None, refresh: bool, api_base: str):
     if refresh:
         with closing(connect()) as db:
             db.execute("DELETE FROM cache WHERE category=?", (category,))
@@ -294,4 +310,40 @@ async def list_content(category: Literal["articles", "lapak", "produk_hukum", "i
         items = [item for item in items if q.casefold() in json.dumps(item, ensure_ascii=False).casefold()]
     total = len(items)
     start = (page - 1) * page_size
-    return {"data": publicize(items[start:start + page_size]), "pagination": {"page": page, "page_size": page_size, "total": total, "pages": (total + page_size - 1) // page_size}, "source": CATEGORIES[category], "cache_ttl_seconds": TTL_SECONDS}
+    source = CATEGORIES[category]
+    return {"data": publicize(items[start:start + page_size], api_base), "pagination": {"page": page, "page_size": page_size, "total": total, "pages": (total + page_size - 1) // page_size}, "source": source, "cache_ttl_seconds": TTL_SECONDS}
+
+
+@app.get("/api/v1/articles", tags=["articles"])
+async def list_articles(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("articles", q, page, page_size, None, refresh, str(request.base_url).rstrip("/"))
+
+
+@app.get("/api/v1/lapak", tags=["lapak"])
+async def list_lapak(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), category_id: int | None = Query(None, description="Lapak upstream category ID"), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("lapak", q, page, page_size, category_id, refresh, str(request.base_url).rstrip("/"))
+
+
+@app.get("/api/v1/produk_hukum", tags=["produk_hukum"])
+async def list_produk_hukum(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("produk_hukum", q, page, page_size, None, refresh, str(request.base_url).rstrip("/"))
+
+
+@app.get("/api/v1/informasi_publik", tags=["informasi_publik"])
+async def list_informasi_publik(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("informasi_publik", q, page, page_size, None, refresh, str(request.base_url).rstrip("/"))
+
+
+@app.get("/api/v1/galeri", tags=["galeri"])
+async def list_galeri(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("galeri", q, page, page_size, None, refresh, str(request.base_url).rstrip("/"))
+
+
+@app.get("/api/v1/pembangunan", tags=["pembangunan"])
+async def list_pembangunan(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("pembangunan", q, page, page_size, None, refresh, str(request.base_url).rstrip("/"))
+
+
+@app.get("/api/v1/apbdes", tags=["apbdes"])
+async def list_apbdes(request: Request, q: str | None = Query(None, description="Case-insensitive search across item fields"), page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), refresh: bool = Query(False, description="Force refresh the 24-hour cache")):
+    return await _list_content("apbdes", q, page, page_size, None, refresh, str(request.base_url).rstrip("/"))
