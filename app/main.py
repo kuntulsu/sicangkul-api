@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import logging
 import os
 import sqlite3
+import tempfile
 import time
 from contextlib import closing
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse, urlencode
 
 import httpx
@@ -15,7 +21,12 @@ from .scraper import BASE_URL, CATEGORIES, parse_listing, parse_lapak, parse_lap
 
 DB_PATH = os.getenv("DATABASE_PATH", "cache.sqlite3")
 TTL_SECONDS = 86400
+MEDIA_CACHE_DIR = os.getenv(
+    "MEDIA_CACHE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "media-cache"),
+)
 app = FastAPI(title="Pecangaan Kulon Open Data API", version="1.0.0", description="Normalized public content from the official village website. Cache refreshes every 24 hours.")
+logger = logging.getLogger(__name__)
 
 
 def publicize(value, api_base: str = ""):
@@ -47,21 +58,93 @@ def publicize(value, api_base: str = ""):
     return value
 
 
+def _media_cache_file(path: str) -> str:
+    key = hashlib.sha256(path.encode("utf-8")).hexdigest()
+    return os.path.join(MEDIA_CACHE_DIR, key + ".cache")
+
+
+def _read_media_cache(path: str):
+    cache_file = _media_cache_file(path)
+    try:
+        with open(cache_file, "rb") as cached:
+            metadata, separator, content = cached.read().partition(b"\n")
+        if not separator:
+            return None
+        content_type = json.loads(metadata.decode("utf-8"))["content_type"]
+        return content, content_type
+    except (OSError, KeyError, TypeError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _write_media_cache(path: str, content: bytes, content_type: str) -> None:
+    os.makedirs(MEDIA_CACHE_DIR, exist_ok=True)
+    cache_file = _media_cache_file(path)
+    payload = json.dumps({"content_type": content_type}).encode("utf-8") + b"\n" + content
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=MEDIA_CACHE_DIR, delete=False) as temporary:
+            temp_path = temporary.name
+            temporary.write(payload)
+        os.replace(temp_path, cache_file)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
 @app.get("/api/v1/media", tags=["media"])
 async def media(path: str = Query(..., description="Relative source media path returned by this API")):
     if not path.startswith(("/storage-desa", "/desa/upload/")) or ".." in path.split("?")[0].split("/"):
         raise HTTPException(400, "Unsupported media path")
+    cached = await asyncio.to_thread(_read_media_cache, path)
+    if cached:
+        content, content_type = cached
+        return Response(content=content, media_type=content_type,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=True, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Referer": BASE_URL + "/",
+            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
         }) as client:
-            upstream = await client.get(BASE_URL + path)
+            try:
+                await client.get(
+                    BASE_URL + "/",
+                    headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                )
+            except httpx.HTTPError:
+                # The asset may still be directly available; continue with the same client.
+                pass
+            for attempt in range(3):
+                upstream = await client.get(BASE_URL + path, headers={"Referer": BASE_URL + "/"})
+                if upstream.status_code not in (429, 503) or attempt == 2:
+                    break
+                retry_after = upstream.headers.get("Retry-After", "")
+                try:
+                    delay = max(0.0, float(retry_after))
+                except ValueError:
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        delay = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        delay = 1.0 * (2 ** attempt)
+                await asyncio.sleep(delay)
             upstream.raise_for_status()
     except httpx.HTTPError as exc:
+        logger.warning(
+            "Source media request failed (%s, status=%s)",
+            type(exc).__name__,
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "unavailable",
+        )
         raise HTTPException(502, "Source media is unavailable") from exc
-    return Response(content=upstream.content, media_type=upstream.headers.get("content-type", "application/octet-stream"),
-                    headers={"Cache-Control": "public, max-age=86400"})
+    content_type = upstream.headers.get("content-type", "application/octet-stream")
+    try:
+        await asyncio.to_thread(_write_media_cache, path, upstream.content, content_type)
+    except OSError as exc:
+        logger.warning("Could not write source media cache (%s)", type(exc).__name__)
+    return Response(content=upstream.content, media_type=content_type,
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 def connect():
