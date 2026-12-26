@@ -21,6 +21,8 @@ app = FastAPI(title="Pecangaan Kulon Open Data API", version="1.0.0", descriptio
 def publicize(value, api_base: str = ""):
     """Hide the source host, proxy its assets, and absolutize other relative URLs."""
     if isinstance(value, str):
+        if BASE_URL in value and not value.startswith(BASE_URL):
+            value = value.replace(BASE_URL, "")
         parsed = urlparse(value)
         path = parsed.path
         official = parsed.netloc == urlparse(BASE_URL).netloc
@@ -34,9 +36,9 @@ def publicize(value, api_base: str = ""):
             source_path = path + (("?" + parsed.query) if parsed.query else "")
             return f"{api_base}/api/v1/media?" + urlencode({"path": source_path})
         if official:
-            return path + (("?" + parsed.query) if parsed.query else "") + (("#" + parsed.fragment) if parsed.fragment else "")
+            return api_base + path + (("?" + parsed.query) if parsed.query else "") + (("#" + parsed.fragment) if parsed.fragment else "")
         if value.startswith("/") and not value.startswith("//"):
-            return BASE_URL + value
+            return api_base + value
         return value
     if isinstance(value, list):
         return [publicize(item, api_base) for item in value]
