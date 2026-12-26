@@ -304,13 +304,21 @@ async def lapak_categories(request: Request, refresh: bool = False):
 
 
 @app.get("/api/v1/articles/detail", tags=["articles"])
-async def article_detail(request: Request, url: str = Query(..., description="Article path (for example /artikel/2026/12/14/slug) or absolute official URL"), refresh: bool = False):
+async def article_detail(request: Request, url: str = Query(..., description="Full article URL returned by /api/v1/articles, or an absolute official article URL"), refresh: bool = False):
     api_base = str(request.base_url).rstrip("/")
-    if url.startswith("/"):
-        url = BASE_URL + url
     parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.netloc != "pecangaankulon.jepara.go.id" or not parsed.path.startswith("/artikel/"):
-        raise HTTPException(400, "url must be an article path or official HTTPS article URL")
+    api_origin = urlparse(api_base)
+    source_origin = urlparse(BASE_URL)
+    # /api/v1/articles returns API-origin absolute URLs. Map those back to the
+    # official source so its URL can be passed directly into this endpoint.
+    if parsed.scheme == api_origin.scheme and parsed.netloc == api_origin.netloc:
+        url = BASE_URL + parsed.path + (("?" + parsed.query) if parsed.query else "")
+        parsed = urlparse(url)
+    elif not parsed.scheme and not parsed.netloc and url.startswith("/"):
+        url = BASE_URL + url
+        parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.netloc != source_origin.netloc or not parsed.path.startswith("/artikel/"):
+        raise HTTPException(400, "url must be a full article URL returned by /api/v1/articles or an official HTTPS article URL")
     key = "article_detail:" + url
     with closing(connect()) as db:
         cached = db.execute("SELECT payload,fetched_at FROM cache WHERE category=?", (key,)).fetchone()
